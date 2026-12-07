@@ -82,13 +82,15 @@ def resolve_data_reference(value: Any, root_instance: Any) -> Any:
             elif isinstance(current, list):
                 current = current[int(part)]
             else:
-                return value  # Can't navigate further
+                return _UNRESOLVED
         return current
     except (KeyError, IndexError, ValueError):
-        return value  # Reference not found, return original
+        return _UNRESOLVED
 
 
-def resolve_data_in_schema(schema: Any, root_instance: Any) -> Any:
+def resolve_data_in_schema(
+    schema: Any, root_instance: Any, allow_intrinsics: bool = False
+) -> Any:
     """
     Recursively resolve all $data references in a schema.
     """
@@ -119,6 +121,12 @@ def resolve_data_in_schema(schema: Any, root_instance: Any) -> Any:
             if k in _data_keywords:
                 resolved = resolve_data_reference(v, root_instance)
                 if resolved is _UNRESOLVED:
+                    result["cfnUnresolved"] = True
+                    continue
+                # Intrinsics are deployment-time values unless a cfnContext
+                # explicitly requests literal comparison of function objects.
+                if not allow_intrinsics and is_function(resolved)[0] is not None:
+                    result["cfnUnresolved"] = True
                     continue
                 if k in _numeric_keywords:
                     try:
@@ -135,10 +143,18 @@ def resolve_data_in_schema(schema: Any, root_instance: Any) -> Any:
                     continue
                 result[k] = resolved
             else:
-                result[k] = resolve_data_in_schema(v, root_instance)
+                literal_functions = allow_intrinsics or (
+                    k == "cfnContext"
+                    and isinstance(v, dict)
+                    and v.get("functions") == []
+                )
+                result[k] = resolve_data_in_schema(v, root_instance, literal_functions)
         return result
     elif isinstance(schema, list):
-        return [resolve_data_in_schema(item, root_instance) for item in schema]
+        return [
+            resolve_data_in_schema(item, root_instance, allow_intrinsics)
+            for item in schema
+        ]
     else:
         return schema
 
@@ -497,6 +513,30 @@ def _resolve_remote(
     return None, None
 
 
+def _canonicalize_reference(value: Any, attribute: str) -> Any:
+    """Rewrite a GetAtt to its equivalent Ref form.
+
+    For a resource attribute whose value is the same as the resource's
+    Ref return value (for example RestApiId on AWS::ApiGateway::RestApi),
+    ``{"Fn::GetAtt": ["LogicalId", attribute]}`` denotes the same value
+    as ``{"Ref": "LogicalId"}``. Rewrite the GetAtt form (list or string)
+    to the Ref form so literal comparisons treat them as equal. All other
+    values are returned unchanged, so a GetAtt on a different attribute
+    is never mistaken for the Ref value.
+    """
+    fn_k, fn_v = is_function(value)
+    if fn_k != "Fn::GetAtt":
+        return value
+    if isinstance(fn_v, list):
+        if len(fn_v) == 2 and fn_v[1] == attribute:
+            return {"Ref": fn_v[0]}
+    elif isinstance(fn_v, str):
+        parts = fn_v.split(".", 1)
+        if len(parts) == 2 and parts[1] == attribute:
+            return {"Ref": parts[0]}
+    return value
+
+
 def _gather_properties(
     validator: Validator,
     resource_name: str | None,
@@ -549,6 +589,15 @@ def _gather_properties(
                 gathered[key] = default
             continue
 
+        # A property spec may name the GetAtt attribute that is equivalent
+        # to Ref for the referenced resource (for example RestApiId on a
+        # RestApi). Canonicalize such values so Ref and GetAtt forms of the
+        # same reference compare equal.
+        if isinstance(spec, dict):
+            attribute = spec.get("resolveReference")
+            if attribute is not None:
+                value = _canonicalize_reference(value, attribute)
+
         gathered[key] = value
     return gathered
 
@@ -583,6 +632,8 @@ def _validate_gathered(
     for err in scenario_validator.descend(
         gathered, resolved_schema, schema_path="schema"
     ):
+        if err.unknown:
+            continue
         if not err.path:
             yield err
             continue
@@ -636,10 +687,18 @@ def _function_unknown(
     return
 
 
+def cfnUnresolved(
+    validator: Validator, value: Any, instance: Any, schema: dict[str, Any]
+) -> ValidationResult:
+    """Preserve unknown comparisons through negation and conditional schemas."""
+    yield ValidationError("Cannot resolve gathered schema value", unknown=True)
+
+
 cfn_validators: dict[str, V] = {
     "additionalProperties": additionalProperties,
     "cfnContext": cfnContext,
     "cfnGather": cfnGather,
+    "cfnUnresolved": cfnUnresolved,
     "dynamicValidation": dynamicValidation,
     "type": cfn_type,
     # CloudFormation intrinsic functions - default to unknown
